@@ -1,0 +1,6 @@
+{
+  "name": "PanelVault",
+  "description": "Digital panel store with role-based admin and staff management powered by Firebase.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

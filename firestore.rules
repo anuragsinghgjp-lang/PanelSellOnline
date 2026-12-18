@@ -1,0 +1,434 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Primitive Helpers ---
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isBootstrappedOwner() {
+      return isSignedIn() &&
+             request.auth.token.email_verified == true &&
+             request.auth.token.email == 'anuragsinghgjp@gmail.com';
+    }
+
+    function userDocExists() {
+      return exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function myUserData() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function isActiveStaff() {
+      return isBootstrappedOwner() || (
+        isSignedIn() &&
+        userDocExists() &&
+        myUserData().accountStatus == 'ACTIVE' &&
+        myUserData().role in ['OWNER', 'CO_OWNER', 'ADMIN', 'MODERATOR', 'SELLER', 'SUPPORT_STAFF']
+      );
+    }
+
+    function isOwner() {
+      return isBootstrappedOwner() || (
+        isSignedIn() &&
+        userDocExists() &&
+        myUserData().accountStatus == 'ACTIVE' &&
+        myUserData().role == 'OWNER'
+      );
+    }
+
+    function isOwnerOrCoOwner() {
+      return isOwner() || (
+        isSignedIn() &&
+        userDocExists() &&
+        myUserData().accountStatus == 'ACTIVE' &&
+        myUserData().role == 'CO_OWNER'
+      );
+    }
+
+    function isOwnerOrAdmin() {
+      return isOwnerOrCoOwner() || (
+        isSignedIn() &&
+        userDocExists() &&
+        myUserData().accountStatus == 'ACTIVE' &&
+        myUserData().role == 'ADMIN'
+      );
+    }
+
+    function hasPermission(perm) {
+      return isOwner() || (
+        isActiveStaff() && (
+          myUserData().role == 'CO_OWNER' ||
+          (myUserData().role == 'ADMIN' && perm != 'MANAGE_ROLES') ||
+          (perm in myUserData().permissions)
+        )
+      );
+    }
+
+    function canManageTargetUser(existingRole, incomingRole) {
+      return isOwner() ||
+        (isOwnerOrCoOwner() && existingRole != 'OWNER' && incomingRole != 'OWNER') ||
+        (hasPermission('MANAGE_USERS') &&
+          existingRole in ['CUSTOMER', 'SUPPORT_STAFF', 'SELLER', 'MODERATOR'] &&
+          incomingRole in ['CUSTOMER', 'SUPPORT_STAFF', 'SELLER', 'MODERATOR']);
+    }
+
+    // --- Validation Helpers ---
+    function isValidUser(data) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'role', 'permissions', 'accountStatus', 'emailVerified', 'notifyAnnouncements', 'notifyEnquiries', 'notifyProducts', 'createdAt', 'updatedAt']) &&
+             data.keys().hasOnly(['uid', 'email', 'displayName', 'photoUrl', 'role', 'permissions', 'accountStatus', 'emailVerified', 'sellerDiscord', 'sellerInstagram', 'notifyAnnouncements', 'notifyEnquiries', 'notifyProducts', 'createdAt', 'updatedAt']) &&
+             data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 &&
+             data.email is string && data.email.size() >= 3 && data.email.size() <= 120 &&
+             data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 60 &&
+             (!('photoUrl' in data) || (data.photoUrl is string && data.photoUrl.size() <= 500)) &&
+             data.role in ['CUSTOMER', 'SUPPORT_STAFF', 'SELLER', 'MODERATOR', 'ADMIN', 'CO_OWNER', 'OWNER'] &&
+             data.permissions is list && data.permissions.size() <= 20 &&
+             (data.permissions.size() == 0 || data.permissions[0] is string) &&
+             data.accountStatus in ['ACTIVE', 'SUSPENDED'] &&
+             data.emailVerified is bool &&
+             (!('sellerDiscord' in data) || (data.sellerDiscord is string && data.sellerDiscord.size() <= 300)) &&
+             (!('sellerInstagram' in data) || (data.sellerInstagram is string && data.sellerInstagram.size() <= 300)) &&
+             data.notifyAnnouncements is bool &&
+             data.notifyEnquiries is bool &&
+             data.notifyProducts is bool &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidWishlistItem(data) {
+      return data.keys().hasAll(['productId', 'productName', 'price', 'currency', 'createdAt']) &&
+             data.keys().hasOnly(['productId', 'productName', 'price', 'currency', 'imageData', 'createdAt']) &&
+             data.productId is string && isValidId(data.productId) &&
+             data.productName is string && data.productName.size() >= 1 && data.productName.size() <= 80 &&
+             data.price is number && data.price >= 0 && data.price <= 10000000 &&
+             data.currency is string && data.currency.size() >= 1 && data.currency.size() <= 8 &&
+             (!('imageData' in data) || (data.imageData is string && data.imageData.size() <= 250000)) &&
+             data.createdAt is timestamp && data.createdAt <= request.time;
+    }
+
+    function isValidNotification(data) {
+      return data.keys().hasAll(['title', 'body', 'category', 'read', 'createdAt']) &&
+             data.keys().hasOnly(['title', 'body', 'category', 'read', 'targetId', 'createdAt']) &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 100 &&
+             data.body is string && data.body.size() >= 1 && data.body.size() <= 500 &&
+             data.category is string && data.category.size() >= 1 && data.category.size() <= 30 &&
+             data.read is bool &&
+             (!('targetId' in data) || (data.targetId is string && data.targetId.size() <= 128)) &&
+             data.createdAt is timestamp && data.createdAt <= request.time;
+    }
+
+    function isValidCategory(data) {
+      return data.keys().hasAll(['storeId', 'name', 'description', 'iconName', 'sortOrder', 'createdAt', 'updatedAt']) &&
+             data.keys().hasOnly(['storeId', 'name', 'description', 'iconName', 'sortOrder', 'createdAt', 'updatedAt']) &&
+             data.storeId == 'panelvault_main' &&
+             data.name is string && data.name.size() >= 2 && data.name.size() <= 40 &&
+             data.description is string && data.description.size() <= 200 &&
+             data.iconName is string && data.iconName.size() >= 1 && data.iconName.size() <= 40 &&
+             data.sortOrder is int && data.sortOrder >= 0 && data.sortOrder <= 1000 &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidProduct(data) {
+      return data.keys().hasAll(['storeId', 'name', 'shortDescription', 'categoryId', 'categoryName', 'price', 'currency', 'description', 'features', 'specifications', 'galleryImages', 'availability', 'featured', 'viewCount', 'enquiryCount', 'createdBy', 'createdAt', 'updatedAt']) &&
+             data.keys().hasOnly(['storeId', 'name', 'shortDescription', 'categoryId', 'categoryName', 'price', 'currency', 'description', 'features', 'specifications', 'imageData', 'galleryImages', 'availability', 'featured', 'viewCount', 'enquiryCount', 'assignedSellerUid', 'assignedSellerName', 'sellerDiscordLink', 'sellerInstagramLink', 'createdBy', 'createdAt', 'updatedAt']) &&
+             data.storeId == 'panelvault_main' &&
+             data.name is string && data.name.size() >= 2 && data.name.size() <= 80 &&
+             data.shortDescription is string && data.shortDescription.size() <= 180 &&
+             data.categoryId is string && isValidId(data.categoryId) &&
+             data.categoryName is string && data.categoryName.size() >= 1 && data.categoryName.size() <= 40 &&
+             data.price is number && data.price >= 0 && data.price <= 10000000 &&
+             data.currency is string && data.currency.size() >= 1 && data.currency.size() <= 8 &&
+             data.description is string && data.description.size() >= 1 && data.description.size() <= 2000 &&
+             data.features is list && data.features.size() <= 20 &&
+             (data.features.size() == 0 || data.features[0] is string) &&
+             data.specifications is list && data.specifications.size() <= 20 &&
+             (data.specifications.size() == 0 || data.specifications[0] is string) &&
+             (!('imageData' in data) || (data.imageData is string && data.imageData.size() <= 250000)) &&
+             data.galleryImages is list && data.galleryImages.size() <= 5 &&
+             (data.galleryImages.size() == 0 || data.galleryImages[0] is string) &&
+             data.availability in ['AVAILABLE', 'OUT_OF_STOCK', 'COMING_SOON', 'HIDDEN'] &&
+             data.featured is bool &&
+             data.viewCount is int && data.viewCount >= 0 &&
+             data.enquiryCount is int && data.enquiryCount >= 0 &&
+             (!('assignedSellerUid' in data) || (data.assignedSellerUid is string && data.assignedSellerUid.size() <= 128)) &&
+             (!('assignedSellerName' in data) || (data.assignedSellerName is string && data.assignedSellerName.size() <= 60)) &&
+             (!('sellerDiscordLink' in data) || (data.sellerDiscordLink is string && data.sellerDiscordLink.size() <= 300)) &&
+             (!('sellerInstagramLink' in data) || (data.sellerInstagramLink is string && data.sellerInstagramLink.size() <= 300)) &&
+             data.createdBy is string && data.createdBy.size() >= 1 && data.createdBy.size() <= 128 &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidAnnouncement(data) {
+      return data.keys().hasAll(['storeId', 'title', 'message', 'priority', 'pinned', 'authorUid', 'authorName', 'createdAt', 'updatedAt']) &&
+             data.keys().hasOnly(['storeId', 'title', 'message', 'priority', 'pinned', 'authorUid', 'authorName', 'createdAt', 'updatedAt']) &&
+             data.storeId == 'panelvault_main' &&
+             data.title is string && data.title.size() >= 2 && data.title.size() <= 100 &&
+             data.message is string && data.message.size() >= 2 && data.message.size() <= 1000 &&
+             data.priority in ['INFO', 'IMPORTANT', 'ALERT'] &&
+             data.pinned is bool &&
+             data.authorUid is string && data.authorUid.size() >= 1 && data.authorUid.size() <= 128 &&
+             data.authorName is string && data.authorName.size() >= 1 && data.authorName.size() <= 60 &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidEnquiry(data) {
+      return data.keys().hasAll(['storeId', 'userId', 'userEmail', 'userName', 'subject', 'message', 'channel', 'status', 'createdAt', 'updatedAt']) &&
+             data.keys().hasOnly(['storeId', 'userId', 'userEmail', 'userName', 'productId', 'productName', 'assignedSellerUid', 'subject', 'message', 'channel', 'status', 'staffReply', 'internalNote', 'repliedByUid', 'repliedByName', 'createdAt', 'updatedAt']) &&
+             data.storeId == 'panelvault_main' &&
+             data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+             data.userEmail is string && data.userEmail.size() >= 3 && data.userEmail.size() <= 120 &&
+             data.userName is string && data.userName.size() >= 1 && data.userName.size() <= 60 &&
+             (!('productId' in data) || (data.productId is string && data.productId.size() <= 128)) &&
+             (!('productName' in data) || (data.productName is string && data.productName.size() <= 80)) &&
+             (!('assignedSellerUid' in data) || (data.assignedSellerUid is string && data.assignedSellerUid.size() <= 128)) &&
+             data.subject is string && data.subject.size() >= 2 && data.subject.size() <= 100 &&
+             data.message is string && data.message.size() >= 2 && data.message.size() <= 1500 &&
+             data.channel in ['IN_APP', 'DISCORD_DM', 'INSTAGRAM_DM'] &&
+             data.status in ['OPEN', 'IN_PROGRESS', 'WAITING_FOR_CUSTOMER', 'RESOLVED', 'CLOSED'] &&
+             (!('staffReply' in data) || (data.staffReply is string && data.staffReply.size() <= 1500)) &&
+             (!('internalNote' in data) || (data.internalNote is string && data.internalNote.size() <= 1000)) &&
+             (!('repliedByUid' in data) || (data.repliedByUid is string && data.repliedByUid.size() <= 128)) &&
+             (!('repliedByName' in data) || (data.repliedByName is string && data.repliedByName.size() <= 60)) &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidStoreSettings(data) {
+      return data.keys().hasAll(['appName', 'tagline', 'discordLink', 'instagramLink', 'supportEmail', 'maintenanceMode', 'maintenanceMessage', 'registrationEnabled', 'updatedBy', 'updatedAt']) &&
+             data.keys().hasOnly(['appName', 'tagline', 'logoData', 'discordLink', 'instagramLink', 'supportEmail', 'maintenanceMode', 'maintenanceMessage', 'registrationEnabled', 'updatedBy', 'updatedAt']) &&
+             data.appName is string && data.appName.size() >= 2 && data.appName.size() <= 30 &&
+             data.tagline is string && data.tagline.size() <= 100 &&
+             (!('logoData' in data) || (data.logoData is string && data.logoData.size() <= 250000)) &&
+             data.discordLink is string && data.discordLink.size() <= 300 &&
+             data.instagramLink is string && data.instagramLink.size() <= 300 &&
+             data.supportEmail is string && data.supportEmail.size() <= 120 &&
+             data.maintenanceMode is bool &&
+             data.maintenanceMessage is string && data.maintenanceMessage.size() <= 300 &&
+             data.registrationEnabled is bool &&
+             data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 128 &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidActivityLog(data) {
+      return data.keys().hasAll(['storeId', 'actorUid', 'actorName', 'actorRole', 'action', 'targetType', 'targetId', 'details', 'createdAt']) &&
+             data.keys().hasOnly(['storeId', 'actorUid', 'actorName', 'actorRole', 'action', 'targetType', 'targetId', 'details', 'createdAt']) &&
+             data.storeId == 'panelvault_main' &&
+             data.actorUid is string && data.actorUid.size() >= 1 && data.actorUid.size() <= 128 &&
+             data.actorName is string && data.actorName.size() >= 1 && data.actorName.size() <= 60 &&
+             data.actorRole is string && data.actorRole.size() >= 1 && data.actorRole.size() <= 30 &&
+             data.action is string && data.action.size() >= 2 && data.action.size() <= 60 &&
+             data.targetType is string && data.targetType.size() >= 2 && data.targetType.size() <= 30 &&
+             data.targetId is string && data.targetId.size() >= 1 && data.targetId.size() <= 128 &&
+             data.details is string && data.details.size() >= 1 && data.details.size() <= 500 &&
+             data.createdAt is timestamp && data.createdAt <= request.time;
+    }
+
+    // --- Collection Rules ---
+
+    // 1. Users + Wishlist & Notification Subcollections
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (request.auth.uid == userId || hasPermission('MANAGE_USERS') || isActiveStaff());
+      allow list: if isSignedIn() && (hasPermission('MANAGE_USERS') || isOwnerOrAdmin());
+
+      allow create: if isSignedIn() &&
+                       isValidId(userId) &&
+                       request.auth.uid == userId &&
+                       incoming().uid == request.auth.uid &&
+                       isValidUser(incoming()) &&
+                       (
+                         (isBootstrappedOwner() && incoming().role == 'OWNER' && incoming().accountStatus == 'ACTIVE') ||
+                         (incoming().role == 'CUSTOMER' && incoming().permissions.size() == 0 && incoming().accountStatus == 'ACTIVE')
+                       );
+
+      allow update: if isSignedIn() &&
+                       isValidId(userId) &&
+                       isValidUser(incoming()) &&
+                       incoming().uid == existing().uid &&
+                       incoming().createdAt == existing().createdAt &&
+                       (
+                         // Action 1: Self profile & notification/seller contact sync (cannot escalate role/permissions/status)
+                         (request.auth.uid == userId &&
+                          incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoUrl', 'email', 'emailVerified', 'sellerDiscord', 'sellerInstagram', 'notifyAnnouncements', 'notifyEnquiries', 'notifyProducts', 'updatedAt'])) ||
+                         // Action 2: Role/Permission/Status update by authorized Admin/Owner
+                         (canManageTargetUser(existing().role, incoming().role) &&
+                          incoming().diff(existing()).affectedKeys().hasOnly(['role', 'permissions', 'accountStatus', 'updatedAt']))
+                       );
+
+      allow delete: if isSignedIn() && isValidId(userId) && isOwner() && request.auth.uid != userId;
+
+      match /wishlist/{productId} {
+        allow get, list: if isSignedIn() && request.auth.uid == userId;
+        allow create, update: if isSignedIn() && isValidId(productId) && request.auth.uid == userId && isValidWishlistItem(incoming()) && incoming().productId == productId;
+        allow delete: if isSignedIn() && isValidId(productId) && request.auth.uid == userId;
+      }
+
+      match /notifications/{notifId} {
+        allow get, list: if isSignedIn() && request.auth.uid == userId;
+        allow create: if isSignedIn() && isValidId(notifId) && isValidNotification(incoming()) && (request.auth.uid == userId || isActiveStaff());
+        allow update: if isSignedIn() && isValidId(notifId) && request.auth.uid == userId && isValidNotification(incoming()) && incoming().diff(existing()).affectedKeys().hasOnly(['read']);
+        allow delete: if isSignedIn() && isValidId(notifId) && request.auth.uid == userId;
+      }
+    }
+
+    // 2. Categories
+    match /categories/{categoryId} {
+      allow get: if isSignedIn() && isValidId(categoryId);
+      allow list: if isSignedIn() && resource.data.storeId == 'panelvault_main';
+
+      allow create: if isSignedIn() && isValidId(categoryId) && isValidCategory(incoming()) && hasPermission('MANAGE_CATEGORIES');
+      allow update: if isSignedIn() &&
+                       isValidId(categoryId) &&
+                       isValidCategory(incoming()) &&
+                       incoming().storeId == existing().storeId &&
+                       incoming().createdAt == existing().createdAt &&
+                       hasPermission('MANAGE_CATEGORIES') &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['name', 'description', 'iconName', 'sortOrder', 'updatedAt']);
+      allow delete: if isSignedIn() && isValidId(categoryId) && hasPermission('MANAGE_CATEGORIES');
+    }
+
+    // 3. Products (HIDDEN products protected for staff/assigned seller; customers see non-HIDDEN)
+    match /products/{productId} {
+      allow get: if isSignedIn() && isValidId(productId) && (existing().availability != 'HIDDEN' || isActiveStaff());
+      allow list: if isSignedIn() && resource.data.storeId == 'panelvault_main';
+
+      allow create: if isSignedIn() &&
+                       isValidId(productId) &&
+                       isValidProduct(incoming()) &&
+                       incoming().createdBy == request.auth.uid &&
+                       hasPermission('MANAGE_PRODUCTS') &&
+                       exists(/databases/$(database)/documents/categories/$(incoming().categoryId));
+
+      allow update: if isSignedIn() &&
+                       isValidId(productId) &&
+                       isValidProduct(incoming()) &&
+                       incoming().storeId == existing().storeId &&
+                       incoming().createdBy == existing().createdBy &&
+                       incoming().createdAt == existing().createdAt &&
+                       (
+                         // Action 1: Admin/Seller product management edit
+                         ((hasPermission('MANAGE_PRODUCTS') || existing().assignedSellerUid == request.auth.uid) &&
+                          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'shortDescription', 'categoryId', 'categoryName', 'price', 'currency', 'description', 'features', 'specifications', 'imageData', 'galleryImages', 'availability', 'featured', 'assignedSellerUid', 'assignedSellerName', 'sellerDiscordLink', 'sellerInstagramLink', 'updatedAt'])) ||
+                         // Action 2: Customer engagement counter increment
+                         (incoming().diff(existing()).affectedKeys().hasOnly(['viewCount', 'enquiryCount', 'updatedAt']) &&
+                          incoming().viewCount >= existing().viewCount &&
+                          incoming().viewCount <= existing().viewCount + 1 &&
+                          incoming().enquiryCount >= existing().enquiryCount &&
+                          incoming().enquiryCount <= existing().enquiryCount + 1)
+                       );
+
+      allow delete: if isSignedIn() && isValidId(productId) && hasPermission('MANAGE_PRODUCTS');
+    }
+
+    // 4. Announcements
+    match /announcements/{announcementId} {
+      allow get: if isSignedIn() && isValidId(announcementId);
+      allow list: if isSignedIn() && resource.data.storeId == 'panelvault_main';
+
+      allow create: if isSignedIn() &&
+                       isValidId(announcementId) &&
+                       isValidAnnouncement(incoming()) &&
+                       incoming().authorUid == request.auth.uid &&
+                       hasPermission('MANAGE_ANNOUNCEMENTS');
+
+      allow update: if isSignedIn() &&
+                       isValidId(announcementId) &&
+                       isValidAnnouncement(incoming()) &&
+                       incoming().storeId == existing().storeId &&
+                       incoming().authorUid == existing().authorUid &&
+                       incoming().createdAt == existing().createdAt &&
+                       hasPermission('MANAGE_ANNOUNCEMENTS') &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['title', 'message', 'priority', 'pinned', 'updatedAt']);
+
+      allow delete: if isSignedIn() && isValidId(announcementId) && hasPermission('MANAGE_ANNOUNCEMENTS');
+    }
+
+    // 5. Enquiries
+    match /enquiries/{enquiryId} {
+      allow get: if isSignedIn() && isValidId(enquiryId) && (existing().userId == request.auth.uid || existing().assignedSellerUid == request.auth.uid || hasPermission('MANAGE_SUPPORT'));
+      allow list: if isSignedIn() && (resource.data.userId == request.auth.uid || resource.data.assignedSellerUid == request.auth.uid || hasPermission('MANAGE_SUPPORT'));
+
+      allow create: if isSignedIn() &&
+                       isValidId(enquiryId) &&
+                       isValidEnquiry(incoming()) &&
+                       incoming().userId == request.auth.uid &&
+                       incoming().status == 'OPEN';
+
+      allow update: if isSignedIn() &&
+                       isValidId(enquiryId) &&
+                       isValidEnquiry(incoming()) &&
+                       incoming().storeId == existing().storeId &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       (
+                         (isOwnerOrAdmin() &&
+                          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'staffReply', 'internalNote', 'repliedByUid', 'repliedByName', 'updatedAt'])) ||
+                         (existing().status != 'CLOSED' &&
+                          (hasPermission('MANAGE_SUPPORT') || existing().assignedSellerUid == request.auth.uid) &&
+                          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'staffReply', 'internalNote', 'repliedByUid', 'repliedByName', 'updatedAt'])) ||
+                         (existing().userId == request.auth.uid &&
+                          existing().status != 'CLOSED' &&
+                          incoming().status == 'CLOSED' &&
+                          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
+                       );
+
+      allow delete: if isSignedIn() && isValidId(enquiryId) && isOwnerOrAdmin();
+    }
+
+    // 6. Store Settings
+    match /store_settings/{settingId} {
+      allow get: if isSignedIn() && settingId == 'global';
+      allow list: if false;
+
+      allow create: if isSignedIn() &&
+                       settingId == 'global' &&
+                       isValidStoreSettings(incoming()) &&
+                       incoming().updatedBy == request.auth.uid &&
+                       (hasPermission('MANAGE_SETTINGS') || isBootstrappedOwner());
+
+      allow update: if isSignedIn() &&
+                       settingId == 'global' &&
+                       isValidStoreSettings(incoming()) &&
+                       incoming().updatedBy == request.auth.uid &&
+                       hasPermission('MANAGE_SETTINGS') &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['appName', 'tagline', 'logoData', 'discordLink', 'instagramLink', 'supportEmail', 'maintenanceMode', 'maintenanceMessage', 'registrationEnabled', 'updatedBy', 'updatedAt']);
+
+      allow delete: if false;
+    }
+
+    // 7. Activity Logs
+    match /activity_logs/{logId} {
+      allow get: if isSignedIn() && isValidId(logId) && hasPermission('VIEW_LOGS');
+      allow list: if isSignedIn() && hasPermission('VIEW_LOGS');
+
+      allow create: if isSignedIn() &&
+                       isValidId(logId) &&
+                       isValidActivityLog(incoming()) &&
+                       incoming().actorUid == request.auth.uid &&
+                       isActiveStaff();
+
+      allow update, delete: if false;
+    }
+  }
+}
